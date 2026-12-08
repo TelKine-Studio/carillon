@@ -35,6 +35,9 @@
                 </form>
                 <x-ui.button :href="route('projects.messages.create', [$project, 'from' => $message->id])" icon="pencil">{{ __('Edit the draft') }}</x-ui.button>
             @endif
+            @if ($message->isEditable())
+                <x-ui.button :href="route('projects.messages.edit', [$project, $message])" icon="pencil">{{ __('Edit') }}</x-ui.button>
+            @endif
             @if ($message->isCancelable())
                 <form method="POST" action="{{ route('projects.messages.cancel', [$project, $message]) }}" data-confirm-title="{{ __('Cancel this message?') }}" data-confirm="{{ __('It will not be sent.') }}" data-confirm-action="{{ __('Cancel the message') }}">
                     @csrf

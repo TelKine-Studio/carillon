@@ -1,4 +1,8 @@
 @php
+    // Filters kept when another one changes.
+    $keep = ['q' => $search ?: null, 'label' => $label ?: null, 'period' => $period, 'from' => $from, 'to' => $to];
+    $periods = ['' => __('All dates'), 'today' => __('Today'), '7d' => __('Last 7 days'), '30d' => __('Last 30 days'), 'month' => __('This month'), 'last_month' => __('Last month'), 'custom' => __('Custom period')];
+    $filtered = $search || $status || $label || $period;
     $tabs = ['' => __('All'), 'sent' => __('Sent'), 'scheduled' => __('Scheduled'), 'draft' => __('Drafts'), 'sending' => __('Sending'), 'canceled' => __('Canceled')];
 @endphp
 <x-layouts.app :title="__('Messages').' · '.$project->name">
@@ -10,7 +14,7 @@
     </x-ui.page-header>
 
     <div x-data="liveList('message-results')" data-live-also="message-tabs message-status message-labels">
-    <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div class="mb-4 flex flex-col gap-3">
         <div class="-mx-4 overflow-x-auto px-4 [scrollbar-width:none] sm:mx-0 sm:px-0">
             <nav id="message-tabs" class="scrollbar-none flex gap-1 overflow-x-auto border-b border-zinc-200 dark:border-zinc-800">
                 @foreach ($tabs as $key => $tabLabel)
@@ -18,7 +22,7 @@
                         $count = $key === '' ? $counts->sum() : ($counts[$key] ?? 0);
                         $current = (string) $status === $key;
                     @endphp
-                    <a data-live-link href="{{ route('projects.messages.index', [$project, 'status' => $key ?: null, 'q' => $search ?: null, 'label' => $label ?: null]) }}" @if ($current) aria-current="page" @endif
+                    <a data-live-link href="{{ route('projects.messages.index', [$project, 'status' => $key ?: null, ...$keep]) }}" @if ($current) aria-current="page" @endif
                         @class(['-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2.5 text-sm font-medium whitespace-nowrap transition',
                             'border-brand-600 text-zinc-900 dark:border-brand-400 dark:text-white' => $current,
                             'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white' => ! $current])>
@@ -28,11 +32,18 @@
                 @endforeach
             </nav>
         </div>
-        <form method="GET" data-live class="relative sm:w-72">
-            <span id="message-status">@if ($status)<input type="hidden" name="status" value="{{ $status }}">@endif @if ($label)<input type="hidden" name="label" value="{{ $label }}">@endif</span>
-            <x-ui.icon name="search" class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" />
-            <x-ui.icon name="refresh" class="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 animate-spin text-zinc-400" x-show="loading" x-cloak />
-            <input type="search" name="q" autocomplete="off" value="{{ $search }}" placeholder="{{ __('Search messages…') }}" class="form-control pl-9">
+        <form method="GET" data-live x-data="{ period: @js((string) $period) }" class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+            <span id="message-status" class="contents">@if ($status)<input type="hidden" name="status" value="{{ $status }}">@endif @if ($label)<input type="hidden" name="label" value="{{ $label }}">@endif</span>
+            <div class="relative sm:w-72">
+                <x-ui.icon name="search" class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" />
+                <x-ui.icon name="refresh" class="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 animate-spin text-zinc-400" x-show="loading" x-cloak />
+                <input type="search" name="q" autocomplete="off" value="{{ $search }}" placeholder="{{ __('Search messages…') }}" class="form-control pl-9">
+            </div>
+            <x-ui.select name="period" size="sm" class="sm:w-52" :value="(string) $period" :options="$periods" x-model="period" :aria-label="__('Period')" />
+            <div x-show="period === 'custom'" x-cloak class="grid gap-2 min-[420px]:grid-cols-2 sm:w-[26rem]">
+                <x-ui.input name="from" type="date" :value="$from" :placeholder="__('From')" :aria-label="__('From')" ::disabled="period !== 'custom'" />
+                <x-ui.input name="to" type="date" :value="$to" :placeholder="__('To')" :aria-label="__('To')" ::disabled="period !== 'custom'" />
+            </div>
         </form>
     </div>
 
@@ -42,7 +53,7 @@
             @php
                 $on = mb_strtolower($item) === mb_strtolower($label);
             @endphp
-            <a data-live-link href="{{ route('projects.messages.index', [$project, 'status' => $status ?: null, 'q' => $search ?: null, 'label' => $on ? null : $item]) }}"
+            <a data-live-link href="{{ route('projects.messages.index', [$project, 'status' => $status ?: null, ...$keep, 'label' => $on ? null : $item]) }}"
                 @class(['inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition',
                     'border-brand-500 bg-brand-50 text-brand-800 dark:border-brand-500/60 dark:bg-brand-500/10 dark:text-brand-200' => $on,
                     'border-zinc-200 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-white' => ! $on])>
@@ -99,9 +110,9 @@
                 </table>
             </div>
         @else
-            <x-ui.empty icon="send" :title="$search || $status || $label ? __('No message matches') : __('No message yet')"
-                :description="$search || $status || $label ? __('Try another search or status.') : __('Write your first notification, or send one with the API.')">
-                @if (! $search && ! $status && ! $label)
+            <x-ui.empty icon="send" :title="$filtered ? __('No message matches') : __('No message yet')"
+                :description="$filtered ? __('Try another search, status or period.') : __('Write your first notification, or send one with the API.')">
+                @if (! $filtered)
                     @can('send', $project)
                         <x-ui.button :href="route('projects.messages.create', $project)" icon="send">{{ __('New message') }}</x-ui.button>
                     @endcan

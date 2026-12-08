@@ -42,6 +42,9 @@ class MessageController extends Controller
         $status = $request->query('status');
         $search = trim((string) $request->query('q'));
         $label = trim((string) $request->query('label'));
+        [$period, $from, $to] = $this->period($request);
+        // The date of the list: when it left, else when it leaves, else when it was written.
+        $date = 'coalesce(started_at, send_after, created_at)';
 
         // Messages of journeys are reported on their journey, not here.
         $messages = $project->messages()
@@ -52,6 +55,8 @@ class MessageController extends Controller
                 ->whereContains(['name', 'contents', 'headings', 'labels'], $search)))
             // Stored as JSON: the quotes make it an exact match.
             ->when($label !== '', fn ($q) => $q->whereContains('labels', json_encode($label)))
+            ->when($from, fn ($q) => $q->whereRaw("$date >= ?", [$from->utc()->format('Y-m-d H:i:s')]))
+            ->when($to, fn ($q) => $q->whereRaw("$date <= ?", [$to->utc()->format('Y-m-d H:i:s')]))
             ->latest()
             ->paginate(20)
             ->withQueryString();
@@ -62,9 +67,54 @@ class MessageController extends Controller
             'status' => $status,
             'search' => $search,
             'label' => $label,
+            'period' => $period,
+            'from' => $period === 'custom' ? $from?->toDateString() : null,
+            'to' => $period === 'custom' ? $to?->toDateString() : null,
             'labels' => $this->labels($project),
             'counts' => $project->messages()->whereNull('journey_id')->selectRaw('status, count(*) as total')->groupBy('status')->pluck('total', 'status'),
         ]);
+    }
+
+    /** Periods offered on the list of messages. */
+    public const PERIODS = ['today', '7d', '30d', 'month', 'last_month', 'custom'];
+
+    /**
+     * The period chosen on the list, as its first and last instants (in the
+     * time zone the dates are shown in). A custom period may be open at
+     * either end; an unreadable date is ignored.
+     *
+     * @return array{0: ?string, 1: ?CarbonImmutable, 2: ?CarbonImmutable}
+     */
+    protected function period(Request $request): array
+    {
+        $period = in_array($request->query('period'), self::PERIODS, true) ? $request->query('period') : null;
+        $today = CarbonImmutable::now(config('app.timezone'));
+
+        $day = function (mixed $value): ?CarbonImmutable {
+            if (! is_string($value) || ! preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+                return null;
+            }
+            $date = CarbonImmutable::createFromFormat('!Y-m-d', $value, config('app.timezone'));
+
+            return $date && $date->format('Y-m-d') === $value ? $date : null;
+        };
+
+        [$from, $to] = match ($period) {
+            'today' => [$today->startOfDay(), $today->endOfDay()],
+            '7d' => [$today->subDays(6)->startOfDay(), $today->endOfDay()],
+            '30d' => [$today->subDays(29)->startOfDay(), $today->endOfDay()],
+            'month' => [$today->startOfMonth(), $today->endOfMonth()],
+            'last_month' => [$today->subMonthNoOverflow()->startOfMonth(), $today->subMonthNoOverflow()->endOfMonth()],
+            'custom' => [$day($request->query('from'))?->startOfDay(), $day($request->query('to'))?->endOfDay()],
+            default => [null, null],
+        };
+
+        // Dates typed the wrong way round still mean that span.
+        if ($from && $to && $from->greaterThan($to)) {
+            [$from, $to] = [$to->startOfDay(), $from->endOfDay()];
+        }
+
+        return [$period, $from, $to];
     }
 
     public function create(Request $request, Project $project): View
@@ -76,10 +126,31 @@ class MessageController extends Controller
         $source = $request->query('from') && Str::isUuid($request->query('from')) ? $project->messages()->find($request->query('from')) : null;
         $usedTemplate = $request->query('template') && Str::isUuid($request->query('template')) ? $project->templates()->find($request->query('template')) : null;
 
+        return $this->composer($project, $usedTemplate ?? $source, draft: $source?->status === 'draft' ? $source : null, usedTemplate: $usedTemplate);
+    }
+
+    /** The composer on a scheduled message: saving replaces it. */
+    public function edit(Project $project, Message $message): View|RedirectResponse
+    {
+        $this->authorize('send', $project);
+        abort_unless($message->project_id === $project->id, 404);
+
+        if (! $message->isEditable()) {
+            return redirect()->route('projects.messages.show', [$project, $message])->withErrors(['alert' => __('This message can no longer be edited: it has left or was canceled.')]);
+        }
+
+        $project->load('credentials');
+
+        return $this->composer($project, $message, editing: $message);
+    }
+
+    protected function composer(Project $project, mixed $source, ?Message $draft = null, mixed $usedTemplate = null, ?Message $editing = null): View
+    {
         return view('messages.create', [
             'project' => $project,
-            'source' => $usedTemplate ?? $source,
-            'draft' => $source?->status === 'draft' ? $source : null,
+            'source' => $source,
+            'draft' => $draft,
+            'editing' => $editing,
             'usedTemplate' => $usedTemplate,
             'templates' => $project->templates()->orderBy('name')->get(['id', 'name', 'headings', 'contents']),
             'segments' => $project->segments()->orderBy('name')->pluck('name'),
@@ -92,6 +163,11 @@ class MessageController extends Controller
     public function store(Request $request, Project $project, CreateMessage $create): RedirectResponse
     {
         $this->authorize('send', $project);
+
+        // Editing a scheduled message: the new version replaces it.
+        if (Str::isUuid((string) $request->input('replaces_id'))) {
+            return $this->replace($request, $project, $create);
+        }
 
         // A/B test: two versions to a sample, the winner to the rest later.
         if ($request->boolean('ab_enabled') && ! $request->boolean('save_draft')) {
@@ -139,6 +215,54 @@ class MessageController extends Controller
             ->with('celebrate', $message->status !== 'scheduled')
             ->with('status', $message->status === 'scheduled'
                 ? __('Message scheduled for :date.', ['date' => $message->send_after->setTimezone($request->input('timezone') ?: config('app.timezone'))->isoFormat('LLL')])
+                : __('Message on its way to :count devices.', ['count' => number_format($message->recipients, 0, ',', ' ')]));
+    }
+
+    /**
+     * Saves the new version of a scheduled message and removes the old one.
+     *
+     * The old one is taken from the schedule first, with the same conditional
+     * update as the dispatcher: if its time came meanwhile, one of the two
+     * wins and the message never leaves twice. It goes back to the schedule
+     * when the new version is refused.
+     */
+    protected function replace(Request $request, Project $project, CreateMessage $create): RedirectResponse
+    {
+        $old = $project->messages()->find($request->input('replaces_id'));
+        abort_unless($old, 404);
+
+        $taken = $old->isEditable() && Message::query()->whereKey($old->id)->where('status', 'scheduled')
+            ->update(['status' => 'canceled', 'canceled_at' => now()]);
+        if (! $taken) {
+            return redirect()->route('projects.messages.show', [$project, $old])->withErrors(['alert' => __('This message can no longer be edited: it has left or was canceled.')]);
+        }
+
+        try {
+            $message = $create->handle($project, ComposerInput::fromRequest($request), $request->user());
+        } catch (ValidationException $e) {
+            Message::query()->whereKey($old->id)->where('status', 'canceled')->update(['status' => 'scheduled', 'canceled_at' => null]);
+
+            throw ValidationException::withMessages(['alert' => $this->explain($e)]);
+        } catch (\Throwable $e) {
+            Message::query()->whereKey($old->id)->where('status', 'canceled')->update(['status' => 'scheduled', 'canceled_at' => null]);
+
+            throw $e;
+        }
+
+        $old->delete();
+        // What the form does not carry is kept: the API key and its idempotency
+        // key (a retry must not send it again), the template of its statistics.
+        $message->forceFill([
+            'labels' => Message::cleanLabels($request->input('labels')),
+            'api_key_id' => $old->api_key_id,
+            'idempotency_key' => $old->idempotency_key,
+            'template_id' => $message->template_id ?? $old->template_id,
+        ])->save();
+
+        return redirect()->route('projects.messages.show', [$project, $message])
+            ->with('celebrate', $message->status !== 'scheduled')
+            ->with('status', $message->status === 'scheduled'
+                ? __('Message updated: scheduled for :date.', ['date' => $message->send_after->setTimezone($request->input('timezone') ?: config('app.timezone'))->isoFormat('LLL')])
                 : __('Message on its way to :count devices.', ['count' => number_format($message->recipients, 0, ',', ' ')]));
     }
 

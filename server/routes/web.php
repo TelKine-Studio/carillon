@@ -117,6 +117,7 @@ Route::middleware('auth')->group(function () {
         Route::post('messages', [MessageController::class, 'store'])->name('messages.store');
         Route::post('messages/estimate', [MessageController::class, 'estimate'])->name('messages.estimate');
         Route::post('messages/test', [MessageController::class, 'test'])->name('messages.test');
+        Route::get('messages/{message}/edit', [MessageController::class, 'edit'])->name('messages.edit');
         Route::get('messages/{message}', [MessageController::class, 'show'])->name('messages.show');
         Route::put('messages/{message}/labels', [MessageController::class, 'labelsUpdate'])->name('messages.labels');
         Route::post('messages/{message}/cancel', [MessageController::class, 'cancel'])->name('messages.cancel');

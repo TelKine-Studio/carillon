@@ -440,6 +440,85 @@ class SendingTest extends TestCase
         $this->assertFalse(Subscription::find($phone)->is_test);
     }
 
+    public function test_a_scheduled_message_can_be_edited_until_it_leaves(): void
+    {
+        $owner = $this->project->members()->first();
+        $this->device('ios', 'live-ios');
+        $when = now()->addDay()->startOfMinute()->toImmutable();
+        $id = $this->api()->postJson('/api/v1/notifications', [
+            'name' => 'Concours', 'contents' => ['en' => 'First text'], 'included_segments' => ['All'],
+            'send_after' => $when->toIso8601String(), 'idempotency_key' => 'contest-1',
+        ])->json('id');
+        Message::find($id)->forceFill(['labels' => ['promo']])->save();
+
+        // The report offers it, the composer opens on it with its date.
+        $this->actingAs($owner)->get(route('projects.messages.show', [$this->project, $id]))->assertOk()->assertSee(route('projects.messages.edit', [$this->project, $id]));
+        $this->actingAs($owner)->get(route('projects.messages.edit', [$this->project, $id]))->assertOk()
+            ->assertSee('name="replaces_id" value="'.$id.'"', false)
+            ->assertSee('data-utc="'.$when->toIso8601String().'"', false)
+            ->assertSee('First text')
+            ->assertDontSee('name="save_draft"', false);
+
+        $form = ['name' => 'Concours', 'audience' => 'segments', 'included_segments' => ['Subscribed Users'], 'labels' => 'promo',
+            'texts' => [['language' => 'en', 'body' => 'New text']], 'schedule' => 'later', 'send_at' => $when->addHours(2)->format('Y-m-d\TH:i'), 'timezone' => 'UTC'];
+        $response = $this->actingAs($owner)->post(route('projects.messages.store', $this->project), $form + ['replaces_id' => $id]);
+
+        // One message, the new version, still scheduled; the API key and its idempotency key are kept.
+        $this->assertNull(Message::find($id));
+        $message = Message::sole();
+        $response->assertRedirect(route('projects.messages.show', [$this->project, $message]));
+        $this->assertSame('scheduled', $message->status);
+        $this->assertSame('New text', $message->contents['en']);
+        $this->assertTrue($message->send_after->equalTo($when->addHours(2)));
+        $this->assertSame(['promo'], $message->labels);
+        $this->assertSame('contest-1', $message->idempotency_key);
+        $this->assertNotNull($message->api_key_id);
+        $this->api()->postJson('/api/v1/notifications', ['contents' => ['en' => 'First text'], 'included_segments' => ['All'], 'send_after' => $when->toIso8601String(), 'idempotency_key' => 'contest-1'])
+            ->assertJsonPath('id', $message->id);
+        Http::assertNothingSent();
+
+        // A refused version leaves the scheduled one as it was.
+        $this->actingAs($owner)->post(route('projects.messages.store', $this->project), ['replaces_id' => $message->id, 'texts' => [['language' => 'en', 'body' => '']]] + $form)
+            ->assertSessionHasErrors('alert');
+        $this->assertSame('scheduled', $message->fresh()->status);
+        $this->assertSame(1, Message::count());
+
+        // Once it left, it can no longer be edited.
+        $this->travel(1)->days();
+        $this->travel(3)->hours();
+        $this->artisan('carillon:dispatch-scheduled');
+        $this->assertSame('sent', $message->fresh()->status);
+        $this->actingAs($owner)->get(route('projects.messages.edit', [$this->project, $message]))->assertRedirect(route('projects.messages.show', [$this->project, $message]));
+        $this->actingAs($owner)->post(route('projects.messages.store', $this->project), $form + ['replaces_id' => $message->id, 'send_at' => now()->addDay()->format('Y-m-d\TH:i')])
+            ->assertSessionHasErrors('alert');
+        $this->assertSame(['sent'], Message::pluck('status')->all());
+    }
+
+    public function test_messages_are_filtered_by_period(): void
+    {
+        $owner = $this->project->members()->first();
+        $this->travelTo(now()->setDate(2026, 12, 15)->setTime(12, 0));
+        $make = fn (string $name, array $dates) => Message::create(['project_id' => $this->project->id, 'channel' => 'push', 'name' => $name, 'contents' => ['en' => $name], 'targeting' => [], 'status' => 'sent'] + $dates);
+
+        $make('Sent today', ['started_at' => now()->subHour()]);
+        $make('Sent last month', ['started_at' => now()->setDate(2026, 11, 20)]);
+        $make('Sent last year', ['started_at' => now()->setDate(2025, 6, 1)]);
+        $make('Leaves tomorrow', ['status' => 'scheduled', 'send_after' => now()->addDay()]);
+
+        $list = fn (array $query) => $this->actingAs($owner)->get(route('projects.messages.index', [$this->project, ...$query]))->assertOk();
+
+        $list(['period' => 'today'])->assertSee('Sent today')->assertDontSee('Sent last month')->assertDontSee('Leaves tomorrow');
+        $list(['period' => 'month'])->assertSee('Sent today')->assertSee('Leaves tomorrow')->assertDontSee('Sent last month');
+        $list(['period' => 'last_month'])->assertSee('Sent last month')->assertDontSee('Sent today');
+        $list(['period' => '30d'])->assertSee('Sent last month')->assertSee('Sent today')->assertDontSee('Sent last year')->assertDontSee('Leaves tomorrow');
+        $list(['period' => 'custom', 'from' => '2025-01-01', 'to' => '2025-12-31'])->assertSee('Sent last year')->assertDontSee('Sent today');
+        // Open at one end, the wrong way round, or unreadable.
+        $list(['period' => 'custom', 'from' => '2026-12-16'])->assertSee('Leaves tomorrow')->assertDontSee('Sent today');
+        $list(['period' => 'custom', 'from' => '2025-12-31', 'to' => '2025-01-01'])->assertSee('Sent last year')->assertDontSee('Sent today');
+        $list(['period' => 'custom', 'from' => '2026-02-31'])->assertSee('Sent last year')->assertSee('Sent today');
+        $list(['period' => 'last_month', 'q' => 'zzz'])->assertSee('Try another search, status or period.');
+    }
+
     public function test_searches_work_on_any_column_type_and_ignore_case(): void
     {
         $owner = $this->project->members()->first();

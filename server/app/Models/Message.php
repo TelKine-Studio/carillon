@@ -104,6 +104,15 @@ class Message extends Model
         return $texts[$language] ?? $texts['en'] ?? reset($texts) ?: null;
     }
 
+    /**
+     * A message scheduled from the dashboard or the API can still be changed
+     * until it leaves. A/B tests, journeys and tests keep what was sent.
+     */
+    public function isEditable(): bool
+    {
+        return $this->status === 'scheduled' && ! $this->journey_id && ! $this->ab_test_id && ! $this->is_test;
+    }
+
     public function isCancelable(): bool
     {
         // Delivered per time zone: the batches still waiting can be canceled.

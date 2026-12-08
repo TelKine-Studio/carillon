@@ -116,6 +116,9 @@ Alpine.data('datePicker', (withTime = false, min = null) => ({
             altInput: true,
             altFormat: timeOnly ? 'H:i' : withTime ? (french ? 'j F Y à H:i' : 'F j, Y at H:i') : (french ? 'j F Y' : 'F j, Y'),
             minDate: min || null,
+            // A date kept in UTC (a scheduled message being changed), shown in
+            // the time zone of the browser.
+            defaultDate: this.$el.value || (this.$el.dataset.utc ? new Date(this.$el.dataset.utc) : null),
             disableMobile: true,
             monthSelectorType: 'static',
         });
@@ -435,7 +438,9 @@ Alpine.data('liveList', (target) => ({
                 this.timer = setTimeout(() => this.load(this.urlOf(form), { replace: true }), 300);
             });
             form.addEventListener('change', (event) => {
-                if (event.target.matches('select') && !this.syncing) this.load(this.urlOf(form));
+                // After Alpine has applied what the choice changes (fields it
+                // disables or shows), so the address carries only what counts.
+                if (event.target.matches('select') && !this.syncing) this.$nextTick(() => this.load(this.urlOf(form)));
             });
         }
         this.$el.addEventListener('click', (event) => {

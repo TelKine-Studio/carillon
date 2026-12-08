@@ -2606,5 +2606,14 @@
     "Unknown subscription.": "Abonnement inconnu.",
     "Token removed.": "Jeton supprimé.",
     "iOS 18 channel": "canal iOS 18",
-    "channel": "canal"
+    "channel": "canal",
+    "Edit the message": "Modifier le message",
+    "Save the changes": "Enregistrer les modifications",
+    "This message can no longer be edited: it has left or was canceled.": "Ce message ne peut plus être modifié : il est parti ou a été annulé.",
+    "Message updated: scheduled for :date.": "Message modifié : programmé pour le :date.",
+    "All dates": "Toutes les dates",
+    "This month": "Ce mois-ci",
+    "Last month": "Le mois dernier",
+    "Custom period": "Période personnalisée",
+    "Try another search, status or period.": "Essayez une autre recherche, un autre statut ou une autre période."
 }

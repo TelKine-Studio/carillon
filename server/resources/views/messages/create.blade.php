@@ -6,6 +6,8 @@
     // The same composer edits templates ($template set, or $templateMode for a new one).
     $template ??= null;
     $templateMode = ($templateMode ?? false) || $template !== null;
+    // A scheduled message opened to be changed: saving replaces it.
+    $editing ??= null;
     $templates ??= collect();
     $locale = in_array(app()->getLocale(), array_keys($languages), true) ? app()->getLocale() : 'en';
     $texts = collect($source?->contents ?? [$locale => ''])->keys()->map(fn ($language) => [
@@ -29,7 +31,7 @@
         'icon' => old('icon', $source?->option('large_icon') ?? $source?->option('chrome_web_icon')),
         'buttons' => old('buttons', collect($source?->option('buttons', []))->map(fn ($b) => ['id' => $b['id'] ?? '', 'text' => $b['text'] ?? ''])->all()),
         'data' => old('data', collect($source?->option('data', []))->map(fn ($v, $k) => ['key' => $k, 'value' => is_scalar($v) ? (string) $v : json_encode($v)])->values()->all()),
-        'schedule' => old('schedule', 'now'),
+        'schedule' => old('schedule', $editing ? 'later' : 'now'),
         'ab' => (bool) old('ab_enabled'),
         'channel' => old('channel', $source instanceof \App\Models\Message ? $source->channel : (in_array($source?->option('target_channel'), ['email', 'sms'], true) ? $source->option('target_channel') : 'push')),
         'whatsapp' => [
@@ -53,7 +55,7 @@
     $builtIn = ['Subscribed Users' => __('Subscribed Users'), 'Active Users' => __('Active Users'), 'Engaged Users' => __('Engaged Users'), 'Inactive Users' => __('Inactive Users'), 'iOS Users' => __('iOS Users'), 'Android Users' => __('Android Users'), 'Web Users' => __('Web Users'), 'Test Devices' => __('Test Devices')];
 @endphp
 @php
-    $heading = $templateMode ? ($template ? __('Edit the template') : __('New template')) : __('New message');
+    $heading = $templateMode ? ($template ? __('Edit the template') : __('New template')) : ($editing ? __('Edit the message') : __('New message'));
 @endphp
 <x-layouts.app :title="$heading.' · '.$project->name">
     <x-ui.page-header :title="$heading" :description="$templateMode ? __('Content you can reuse from the composer or with template_id in the API.') : __('Write a push notification or an email, and choose who receives it.')">
@@ -64,7 +66,7 @@
                 <a href="{{ route('projects.messages.index', $project) }}" class="hover:text-zinc-900 dark:hover:text-white">{{ __('Messages') }}</a>
             @endif
             <x-ui.icon name="chevron-right" class="size-3.5" />
-            <span>{{ $template ? $template->name : __('New') }}</span>
+            <span>{{ $template ? $template->name : ($editing ? $editing->label() : __('New')) }}</span>
         </x-slot:breadcrumb>
         @if (! $templateMode && $templates->isNotEmpty())
             <div x-data="{ open: false }" class="relative">
@@ -94,6 +96,9 @@
         @endif
         @if ($usedTemplate ?? null)
             <input type="hidden" name="template_id" value="{{ $usedTemplate->id }}">
+        @endif
+        @if ($editing)
+            <input type="hidden" name="replaces_id" value="{{ $editing->id }}">
         @endif
         <input type="hidden" name="timezone" x-init="$el.value = Intl.DateTimeFormat().resolvedOptions().timeZone">
 
@@ -483,8 +488,8 @@
                 </div>
             </x-ui.card>
 
-            {{-- A/B test --}}
-            @unless ($templateMode)
+            {{-- A/B test (not for a scheduled message being changed) --}}
+            @unless ($templateMode || $editing)
                 <div x-show="channel === 'push'">
                     <x-ui.card class="composer-step" :title="__('A/B test')" :description="__('Try two versions on a sample of the audience, then send the best one to the rest.')" icon="activity">
                         <x-slot:actions>
@@ -514,7 +519,7 @@
                     @endforeach
                 </div>
                 <div x-show="schedule === 'later'" x-cloak class="mt-5">
-                    <x-ui.input name="send_at" type="datetime-local" min="today" :label="__('Date and time')" :hint="__('In your time zone.')" />
+                    <x-ui.input name="send_at" type="datetime-local" min="today" :label="__('Date and time')" :hint="__('In your time zone.')" :data-utc="$editing?->send_after?->toIso8601String()" />
                 </div>
                 <div x-show="schedule === 'smart'" x-cloak class="mt-4 flex items-start gap-2 rounded-lg bg-zinc-50 p-3 text-sm text-zinc-600 dark:bg-white/5 dark:text-zinc-300">
                     <x-ui.icon name="sparkles" class="mt-0.5 size-4 shrink-0 text-brand-600" />
@@ -642,14 +647,16 @@
                     <div class="mt-5 flex justify-end gap-2">
                         <x-ui.button type="button" variant="ghost" x-on:click="$dispatch('close-modal', 'review')">{{ __('Back') }}</x-ui.button>
                         <x-ui.button form="composer-form" class="send-plane" icon="send">
-                            <span x-text="ab && channel === 'push' ? @js(__('Start the A/B test')) : (schedule !== 'now' ? @js(__('Schedule the message')) : (channel === 'email' ? @js(__('Send the email')) : (channel === 'sms' ? @js(__('Send the SMS')) : (channel === 'whatsapp' ? @js(__('Send on WhatsApp')) : @js(__('Send the message'))))))">{{ __('Send the message') }}</span>
+                            <span x-text="ab && channel === 'push' ? @js(__('Start the A/B test')) : (schedule !== 'now' ? @js($editing ? __('Save the changes') : __('Schedule the message')) : (channel === 'email' ? @js(__('Send the email')) : (channel === 'sms' ? @js(__('Send the SMS')) : (channel === 'whatsapp' ? @js(__('Send on WhatsApp')) : @js(__('Send the message'))))))">{{ __('Send the message') }}</span>
                         </x-ui.button>
                     </div>
                 </x-ui.modal>
                 @isset($draft)
                     @if ($draft)<input type="hidden" name="draft_id" value="{{ $draft->id }}">@endif
                 @endisset
+                @unless ($editing)
                 <x-ui.button type="submit" name="save_draft" value="1" variant="ghost" class="mt-2 w-full" icon="file">{{ __('Save as draft') }}</x-ui.button>
+                @endunless
                 @php($testDevices = $project->subscriptions()->where('is_test', true)->where('enabled', true)->whereNull('invalid_at')->count())
                 <div x-show="! ['sms', 'whatsapp'].includes(channel)" class="mt-3 border-t border-zinc-100 pt-3 dark:border-zinc-800">
                     <x-ui.button type="button" variant="secondary" class="w-full" icon="smartphone" x-on:click="sendTest({{ \Illuminate\Support\Js::from(route('projects.messages.test', $project)) }})" ::disabled="test.sending">
